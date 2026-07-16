@@ -1,0 +1,5 @@
+# Rust build output
+/target
+
+# Generated installer (build artifact of installer/repix.iss)
+/installer/RepixSetup-*.exe

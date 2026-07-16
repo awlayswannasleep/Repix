@@ -1,0 +1,806 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender};
+
+use eframe::egui;
+use image::RgbaImage;
+
+use crate::clipboard;
+use crate::processor::{self, Job, JobResult, ProcSettings};
+
+const RESOLUTIONS: [u32; 5] = [16, 32, 64, 128, 256];
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Settings {
+    target_size: u32,
+    remove_bg: bool,
+    threshold: f32,
+    export_dir: PathBuf,
+    #[serde(default)]
+    limit_colors: bool,
+    #[serde(default = "default_color_count")]
+    color_count: u32,
+    #[serde(default)]
+    dither: bool,
+    #[serde(default = "default_true")]
+    show_grid: bool,
+}
+
+fn default_color_count() -> u32 {
+    16
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            target_size: 64,
+            remove_bg: true,
+            threshold: 0.5,
+            export_dir: default_export_dir(),
+            limit_colors: false,
+            color_count: default_color_count(),
+            dither: false,
+            show_grid: true,
+        }
+    }
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tool {
+    Draw,
+    Erase,
+    Pick,
+    Select,
+}
+
+fn default_export_dir() -> PathBuf {
+    dirs_pictures().unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn dirs_pictures() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("Pictures"))
+}
+
+/// Where the current image came from — drives output file naming.
+enum Source {
+    File(String),
+    Clipboard,
+}
+
+pub struct RepixApp {
+    settings: Settings,
+    source: Option<Source>,
+    result: Option<RgbaImage>,
+    preview: Option<egui::TextureHandle>,
+    processing: bool,
+    status: String,
+    job_tx: Sender<Job>,
+    result_rx: Receiver<JobResult>,
+    // --- pixel editor state ---
+    tool: Tool,
+    draw_color: egui::Color32,
+    /// Inclusive pixel-space selection: [min_x, min_y, max_x, max_y].
+    selection: Option<[u32; 4]>,
+    sel_anchor: Option<(u32, u32)>,
+    undo_stack: Vec<RgbaImage>,
+    edited: bool,
+    warn_discarded: bool,
+    last_paint: Option<(i32, i32)>,
+    swatches: Vec<egui::Color32>,
+    paste_was_down: bool,
+}
+
+impl RepixApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let settings = cc
+            .storage
+            .and_then(|s| eframe::get_value::<Settings>(s, eframe::APP_KEY))
+            .unwrap_or_default();
+
+        let (job_tx, job_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let ctx = cc.egui_ctx.clone();
+        std::thread::spawn(move || processor::worker_loop(job_rx, result_tx, ctx));
+
+        Self {
+            settings,
+            source: None,
+            result: None,
+            preview: None,
+            processing: false,
+            status: "Drop an image or press Ctrl+V".into(),
+            job_tx,
+            result_rx,
+            tool: Tool::Draw,
+            draw_color: egui::Color32::WHITE,
+            selection: None,
+            sel_anchor: None,
+            undo_stack: Vec::new(),
+            edited: false,
+            warn_discarded: false,
+            last_paint: None,
+            swatches: Vec::new(),
+            paste_was_down: false,
+        }
+    }
+
+    fn proc_settings(&self) -> ProcSettings {
+        ProcSettings {
+            target_size: self.settings.target_size,
+            remove_bg: self.settings.remove_bg,
+            threshold: self.settings.threshold,
+            limit_colors: self.settings.limit_colors,
+            color_count: self.settings.color_count,
+            dither: self.settings.dither,
+        }
+    }
+
+    fn submit_image(&mut self, img: RgbaImage, source: Source) {
+        self.source = Some(source);
+        self.processing = true;
+        self.warn_discarded = self.edited;
+        self.status = "Processing...".into();
+        let _ = self.job_tx.send(Job::NewImage {
+            img,
+            settings: self.proc_settings(),
+        });
+    }
+
+    fn retune(&mut self) {
+        if self.source.is_some() {
+            self.processing = true;
+            self.warn_discarded = self.edited;
+            self.status = "Processing...".into();
+            let _ = self.job_tx.send(Job::Retune {
+                settings: self.proc_settings(),
+            });
+        }
+    }
+
+    fn load_file(&mut self, path: &std::path::Path) {
+        match image::open(path) {
+            Ok(img) => {
+                let stem = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "image".into());
+                self.submit_image(img.to_rgba8(), Source::File(stem));
+            }
+            Err(e) => self.status = format!("Failed to open image: {e}"),
+        }
+    }
+
+    fn paste_from_clipboard(&mut self) {
+        match clipboard::get_clipboard_image() {
+            Ok(img) => self.submit_image(img, Source::Clipboard),
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn poll_results(&mut self, ctx: &egui::Context) {
+        while let Ok(res) = self.result_rx.try_recv() {
+            self.processing = false;
+            match res {
+                JobResult::Done { final_img } => {
+                    self.result = Some(final_img);
+                    self.refresh_texture(ctx);
+                    self.refresh_swatches();
+                    self.undo_stack.clear();
+                    self.edited = false;
+                    self.selection = None;
+                    self.sel_anchor = None;
+                    self.last_paint = None;
+                    self.status = format!(
+                        "Ready — {0}x{0}. Press Save to export.",
+                        self.settings.target_size
+                    );
+                    if self.warn_discarded {
+                        self.status = format!(
+                            "Reprocessed — your manual edits were discarded. {}",
+                            self.status
+                        );
+                        self.warn_discarded = false;
+                    }
+                }
+                JobResult::Error(e) => {
+                    self.status = e;
+                }
+            }
+        }
+    }
+
+    fn refresh_texture(&mut self, ctx: &egui::Context) {
+        let Some(img) = self.result.as_ref() else { return };
+        let size = [img.width() as usize, img.height() as usize];
+        let pixels = egui::ColorImage::from_rgba_unmultiplied(size, img);
+        match self.preview.as_mut() {
+            Some(tex) => tex.set(pixels, egui::TextureOptions::NEAREST),
+            None => {
+                self.preview =
+                    Some(ctx.load_texture("preview", pixels, egui::TextureOptions::NEAREST))
+            }
+        }
+    }
+
+    /// Up to 14 most frequent opaque colors of the current result.
+    fn refresh_swatches(&mut self) {
+        self.swatches.clear();
+        let Some(img) = self.result.as_ref() else { return };
+        let mut counts: std::collections::HashMap<[u8; 3], u32> = std::collections::HashMap::new();
+        for px in img.pixels() {
+            if px.0[3] == 255 {
+                *counts.entry([px.0[0], px.0[1], px.0[2]]).or_default() += 1;
+            }
+        }
+        let mut sorted: Vec<_> = counts.into_iter().collect();
+        sorted.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        self.swatches = sorted
+            .into_iter()
+            .take(14)
+            .map(|(c, _)| egui::Color32::from_rgb(c[0], c[1], c[2]))
+            .collect();
+    }
+
+    fn push_undo(&mut self) {
+        if let Some(img) = self.result.as_ref() {
+            if self.undo_stack.len() >= 64 {
+                self.undo_stack.remove(0);
+            }
+            self.undo_stack.push(img.clone());
+        }
+    }
+
+    fn undo(&mut self, ctx: &egui::Context) {
+        if let Some(prev) = self.undo_stack.pop() {
+            self.result = Some(prev);
+            self.refresh_texture(ctx);
+            self.refresh_swatches();
+            self.edited = !self.undo_stack.is_empty();
+            self.status = "Undo".into();
+        }
+    }
+
+    fn paint_px(&mut self, x: i32, y: i32) {
+        let sel = self.selection;
+        let tool = self.tool;
+        let color = self.draw_color;
+        let Some(img) = self.result.as_mut() else { return };
+        if x < 0 || y < 0 || x >= img.width() as i32 || y >= img.height() as i32 {
+            return;
+        }
+        let (x, y) = (x as u32, y as u32);
+        if let Some([x0, y0, x1, y1]) = sel {
+            if x < x0 || x > x1 || y < y0 || y > y1 {
+                return;
+            }
+        }
+        let px = img.get_pixel_mut(x, y);
+        match tool {
+            Tool::Draw => px.0 = [color.r(), color.g(), color.b(), 255],
+            Tool::Erase => px.0 = [0, 0, 0, 0],
+            _ => {}
+        }
+        self.edited = true;
+    }
+
+    /// Paints a continuous stroke segment so fast mouse moves leave no gaps.
+    fn paint_line(&mut self, from: (i32, i32), to: (i32, i32)) {
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let steps = dx.abs().max(dy.abs()).max(1);
+        for i in 0..=steps {
+            let x = from.0 + dx * i / steps;
+            let y = from.1 + dy * i / steps;
+            self.paint_px(x, y);
+        }
+    }
+
+    fn erase_selection(&mut self, ctx: &egui::Context) {
+        let Some([x0, y0, x1, y1]) = self.selection else { return };
+        self.push_undo();
+        if let Some(img) = self.result.as_mut() {
+            for y in y0..=y1.min(img.height() - 1) {
+                for x in x0..=x1.min(img.width() - 1) {
+                    img.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+                }
+            }
+        }
+        self.edited = true;
+        self.refresh_texture(ctx);
+        self.refresh_swatches();
+        self.status = "Selection erased".into();
+    }
+
+    fn output_path(&self) -> PathBuf {
+        let res = self.settings.target_size;
+        let base = match &self.source {
+            Some(Source::File(stem)) => format!("{stem}_{res}x{res}"),
+            _ => format!(
+                "clipboard_{}_{res}x{res}",
+                chrono::Local::now().format("%Y%m%d_%H%M%S")
+            ),
+        };
+        let dir = &self.settings.export_dir;
+        let mut path = dir.join(format!("{base}.png"));
+        let mut i = 1;
+        while path.exists() {
+            path = dir.join(format!("{base}_{i}.png"));
+            i += 1;
+        }
+        path
+    }
+
+    fn save(&mut self) {
+        let Some(img) = self.result.as_ref() else {
+            self.status = "Nothing to save yet".into();
+            return;
+        };
+        if !self.settings.export_dir.exists() {
+            if let Err(e) = std::fs::create_dir_all(&self.settings.export_dir) {
+                self.status = format!("Cannot create export folder: {e}");
+                return;
+            }
+        }
+        let path = self.output_path();
+        match img.save(&path) {
+            Ok(()) => self.status = format!("Saved: {}", path.display()),
+            Err(e) => self.status = format!("Save failed: {e}"),
+        }
+    }
+
+    fn handle_input(&mut self, ctx: &egui::Context) {
+        // Drag-and-drop anywhere in the window.
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if let Some(path) = dropped.first() {
+            self.load_file(path);
+        }
+
+        // Ctrl+V — image paste. egui-winit swallows the V key event to turn
+        // it into a text Paste (which never fires for images), so the key
+        // press is invisible to egui input. Poll the keyboard directly
+        // instead, but only while our window has focus.
+        let focused = ctx.input(|i| i.focused);
+        let paste_down = focused && ctrl_v_down();
+        if paste_down && !self.paste_was_down {
+            self.paste_from_clipboard();
+        }
+        self.paste_was_down = paste_down;
+
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
+            self.undo(ctx);
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+        {
+            if self.selection.is_some() {
+                self.erase_selection(ctx);
+            }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.selection = None;
+            self.sel_anchor = None;
+        }
+    }
+
+    fn ui_toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            let enabled = self.result.is_some();
+            ui.add_enabled_ui(enabled, |ui| {
+                ui.selectable_value(&mut self.tool, Tool::Draw, "✏ Draw");
+                ui.selectable_value(&mut self.tool, Tool::Erase, "◻ Erase");
+                ui.selectable_value(&mut self.tool, Tool::Pick, "💧 Pick");
+                ui.selectable_value(&mut self.tool, Tool::Select, "▭ Select");
+                ui.separator();
+                ui.color_edit_button_srgba(&mut self.draw_color);
+
+                let sw: Vec<egui::Color32> = self.swatches.clone();
+                for c in sw {
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(16.0, 16.0),
+                        egui::Sense::click(),
+                    );
+                    ui.painter().rect_filled(rect, 2.0, c);
+                    if resp.hovered() || self.draw_color == c {
+                        ui.painter().rect_stroke(
+                            rect,
+                            2.0,
+                            egui::Stroke::new(1.5_f32, ui.visuals().strong_text_color()),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
+                    if resp.clicked() {
+                        self.draw_color = c;
+                        if self.tool == Tool::Pick || self.tool == Tool::Select {
+                            self.tool = Tool::Draw;
+                        }
+                    }
+                }
+
+                ui.separator();
+                if ui
+                    .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("↺ Undo"))
+                    .clicked()
+                {
+                    let ctx = ui.ctx().clone();
+                    self.undo(&ctx);
+                }
+                ui.checkbox(&mut self.settings.show_grid, "Grid");
+            });
+        });
+    }
+
+    fn ui_settings(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+
+        ui.horizontal(|ui| {
+            ui.label("Resolution:");
+            for res in RESOLUTIONS {
+                let label = format!("{res}x{res}");
+                if ui
+                    .radio_value(&mut self.settings.target_size, res, label)
+                    .changed()
+                {
+                    changed = true;
+                }
+            }
+        });
+
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(&mut self.settings.remove_bg, "Remove background")
+                .changed()
+            {
+                changed = true;
+            }
+            ui.add_enabled_ui(self.settings.remove_bg, |ui| {
+                ui.label("Threshold:");
+                let slider = ui.add(
+                    egui::Slider::new(&mut self.settings.threshold, 0.0..=1.0)
+                        .fixed_decimals(2),
+                );
+                if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+                    changed = true;
+                }
+            });
+        });
+
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(&mut self.settings.limit_colors, "Limit colors")
+                .changed()
+            {
+                changed = true;
+            }
+            ui.add_enabled_ui(self.settings.limit_colors, |ui| {
+                ui.label("Colors:");
+                let slider = ui.add(
+                    egui::Slider::new(&mut self.settings.color_count, 2..=64)
+                        .logarithmic(true),
+                );
+                if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+                    changed = true;
+                }
+                if ui
+                    .checkbox(&mut self.settings.dither, "Dither")
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Export folder:");
+            let dir_text = self.settings.export_dir.display().to_string();
+            ui.add(
+                egui::Label::new(egui::RichText::new(dir_text).monospace())
+                    .truncate(),
+            );
+            if ui.button("Browse...").clicked() {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_directory(&self.settings.export_dir)
+                    .pick_folder()
+                {
+                    self.settings.export_dir = dir;
+                }
+            }
+        });
+
+        if changed {
+            self.retune();
+        }
+    }
+
+    fn ui_preview(&mut self, ui: &mut egui::Ui) {
+        let avail = ui.available_size();
+        let side = avail.x.min(avail.y - 8.0).max(64.0);
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(avail.x, side),
+            egui::Sense::click_and_drag(),
+        );
+        let square = egui::Rect::from_center_size(rect.center(), egui::vec2(side, side));
+
+        paint_checkerboard(ui.painter(), square);
+
+        if let Some(tex) = &self.preview {
+            ui.painter().image(
+                tex.id(),
+                square,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        } else {
+            ui.painter().text(
+                square.center(),
+                egui::Align2::CENTER_CENTER,
+                "Drop image here\nor press Ctrl+V",
+                egui::FontId::proportional(18.0),
+                ui.visuals().weak_text_color(),
+            );
+        }
+
+        let img_size = self.result.as_ref().map(|r| r.dimensions());
+        if let Some((iw, ih)) = img_size {
+            let cell = square.width() / iw as f32;
+
+            // Pixel grid (only when cells are big enough to matter).
+            if self.settings.show_grid && cell >= 5.0 {
+                let stroke =
+                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(128, 128, 128, 40));
+                for i in 1..iw {
+                    let x = square.min.x + i as f32 * cell;
+                    ui.painter()
+                        .line_segment([egui::pos2(x, square.min.y), egui::pos2(x, square.max.y)], stroke);
+                }
+                for i in 1..ih {
+                    let y = square.min.y + i as f32 * cell;
+                    ui.painter()
+                        .line_segment([egui::pos2(square.min.x, y), egui::pos2(square.max.x, y)], stroke);
+                }
+            }
+
+            self.handle_canvas_input(ui, &response, square, iw, ih);
+
+            // Selection overlay (committed or in progress).
+            if let Some([x0, y0, x1, y1]) = self.selection {
+                let sel_rect = egui::Rect::from_min_max(
+                    egui::pos2(square.min.x + x0 as f32 * cell, square.min.y + y0 as f32 * cell),
+                    egui::pos2(
+                        square.min.x + (x1 + 1) as f32 * cell,
+                        square.min.y + (y1 + 1) as f32 * cell,
+                    ),
+                );
+                ui.painter().rect_stroke(
+                    sel_rect,
+                    0.0,
+                    egui::Stroke::new(2.0_f32, egui::Color32::BLACK),
+                    egui::StrokeKind::Outside,
+                );
+                ui.painter().rect_stroke(
+                    sel_rect,
+                    0.0,
+                    egui::Stroke::new(1.0_f32, egui::Color32::WHITE),
+                    egui::StrokeKind::Outside,
+                );
+            }
+
+            // Tool cursor hint.
+            if response.hovered() {
+                let cursor = match self.tool {
+                    Tool::Draw | Tool::Erase => egui::CursorIcon::Crosshair,
+                    Tool::Pick => egui::CursorIcon::PointingHand,
+                    Tool::Select => egui::CursorIcon::Cell,
+                };
+                ui.ctx().set_cursor_icon(cursor);
+            }
+        }
+
+        if self.processing {
+            ui.painter().rect_filled(
+                square,
+                0.0,
+                egui::Color32::from_black_alpha(96),
+            );
+            ui.painter().text(
+                square.center(),
+                egui::Align2::CENTER_CENTER,
+                "Processing...",
+                egui::FontId::proportional(20.0),
+                egui::Color32::WHITE,
+            );
+        }
+    }
+}
+
+impl RepixApp {
+    fn handle_canvas_input(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        square: egui::Rect,
+        iw: u32,
+        ih: u32,
+    ) {
+        let pos_to_px = |pos: egui::Pos2| -> (i32, i32) {
+            let x = ((pos.x - square.min.x) / square.width() * iw as f32).floor() as i32;
+            let y = ((pos.y - square.min.y) / square.height() * ih as f32).floor() as i32;
+            (x, y)
+        };
+        let clamp_px = |(x, y): (i32, i32)| -> (u32, u32) {
+            (
+                x.clamp(0, iw as i32 - 1) as u32,
+                y.clamp(0, ih as i32 - 1) as u32,
+            )
+        };
+        let Some(pos) = response.interact_pointer_pos() else {
+            if response.drag_stopped() {
+                self.last_paint = None;
+                self.sel_anchor = None;
+            }
+            return;
+        };
+        let px = pos_to_px(pos);
+
+        match self.tool {
+            Tool::Draw | Tool::Erase => {
+                if response.drag_started() || response.clicked() {
+                    self.push_undo();
+                    self.paint_px(px.0, px.1);
+                    self.last_paint = Some(px);
+                } else if response.dragged() {
+                    let from = self.last_paint.unwrap_or(px);
+                    self.paint_line(from, px);
+                    self.last_paint = Some(px);
+                }
+                if response.drag_stopped() {
+                    self.last_paint = None;
+                    self.refresh_swatches();
+                }
+                let ctx = ui.ctx().clone();
+                self.refresh_texture(&ctx);
+            }
+            Tool::Pick => {
+                if response.clicked() || response.drag_started() {
+                    let (x, y) = clamp_px(px);
+                    if let Some(img) = self.result.as_ref() {
+                        let p = img.get_pixel(x, y);
+                        if p.0[3] > 0 {
+                            self.draw_color = egui::Color32::from_rgb(p.0[0], p.0[1], p.0[2]);
+                            self.tool = Tool::Draw;
+                            self.status = format!(
+                                "Picked #{:02X}{:02X}{:02X} — Draw tool active",
+                                p.0[0], p.0[1], p.0[2]
+                            );
+                        }
+                    }
+                }
+            }
+            Tool::Select => {
+                if response.drag_started() {
+                    self.sel_anchor = Some(clamp_px(px));
+                    self.selection = None;
+                }
+                if let Some((ax, ay)) = self.sel_anchor {
+                    let (cx, cy) = clamp_px(px);
+                    self.selection = Some([
+                        ax.min(cx),
+                        ay.min(cy),
+                        ax.max(cx),
+                        ay.max(cy),
+                    ]);
+                }
+                if response.drag_stopped() {
+                    self.sel_anchor = None;
+                    if let Some([x0, y0, x1, y1]) = self.selection {
+                        self.status = format!(
+                            "Selected {}x{} px — Del to erase, Esc to deselect",
+                            x1 - x0 + 1,
+                            y1 - y0 + 1
+                        );
+                    }
+                } else if response.clicked() {
+                    // Plain click clears the selection.
+                    self.selection = None;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn ctrl_v_down() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
+    const VK_V: i32 = 0x56;
+    unsafe {
+        (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000 != 0)
+            && (GetAsyncKeyState(VK_V) as u16 & 0x8000 != 0)
+    }
+}
+
+#[cfg(not(windows))]
+fn ctrl_v_down() -> bool {
+    false
+}
+
+fn paint_checkerboard(painter: &egui::Painter, rect: egui::Rect) {
+    const CELL: f32 = 12.0;
+    let light = egui::Color32::from_gray(70);
+    let dark = egui::Color32::from_gray(52);
+    painter.rect_filled(rect, 2.0, dark);
+
+    let cols = (rect.width() / CELL).ceil() as i32;
+    let rows = (rect.height() / CELL).ceil() as i32;
+    for row in 0..rows {
+        for col in 0..cols {
+            if (row + col) % 2 == 0 {
+                continue;
+            }
+            let min = rect.min + egui::vec2(col as f32 * CELL, row as f32 * CELL);
+            let cell = egui::Rect::from_min_size(min, egui::vec2(CELL, CELL))
+                .intersect(rect);
+            painter.rect_filled(cell, 0.0, light);
+        }
+    }
+}
+
+impl eframe::App for RepixApp {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, eframe::APP_KEY, &self.settings);
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_results(ctx);
+        self.handle_input(ctx);
+
+        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if self.processing {
+                    ui.spinner();
+                }
+                ui.label(&self.status);
+            });
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            self.ui_settings(ui);
+            ui.separator();
+
+            ui.horizontal(|ui| {
+                let can_save = self.result.is_some() && !self.processing;
+                if ui
+                    .add_enabled(can_save, egui::Button::new("💾 Save PNG"))
+                    .clicked()
+                {
+                    self.save();
+                }
+                if ui.button("📋 Paste (Ctrl+V)").clicked() {
+                    self.paste_from_clipboard();
+                }
+                if ui.button("📂 Open...").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter(
+                            "Images",
+                            &["png", "jpg", "jpeg", "bmp", "webp", "gif", "tif", "tiff"],
+                        )
+                        .pick_file()
+                    {
+                        self.load_file(&path);
+                    }
+                }
+            });
+
+            ui.separator();
+            self.ui_toolbar(ui);
+            ui.separator();
+            self.ui_preview(ui);
+        });
+    }
+}
