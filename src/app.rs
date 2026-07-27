@@ -24,10 +24,16 @@ struct Settings {
     dither: bool,
     #[serde(default = "default_true")]
     show_grid: bool,
+    #[serde(default = "default_fill_tolerance")]
+    fill_tolerance: u32,
 }
 
 fn default_color_count() -> u32 {
     16
+}
+
+fn default_fill_tolerance() -> u32 {
+    12
 }
 
 fn default_true() -> bool {
@@ -45,6 +51,7 @@ impl Default for Settings {
             color_count: default_color_count(),
             dither: false,
             show_grid: true,
+            fill_tolerance: default_fill_tolerance(),
         }
     }
 }
@@ -53,6 +60,7 @@ impl Default for Settings {
 enum Tool {
     Draw,
     Erase,
+    Fill,
     Pick,
     Select,
 }
@@ -287,6 +295,96 @@ impl RepixApp {
         self.edited = true;
     }
 
+    /// Bucket fill. Recolors the clicked color area with the current draw
+    /// color: connected pixels only, or every matching pixel when `global`.
+    /// Pixels match within the tolerance setting; transparency is its own
+    /// "color", so filling the background never bleeds into the object.
+    fn fill(&mut self, x: i32, y: i32, global: bool) -> bool {
+        let Some(img) = self.result.as_ref() else { return false };
+        let (w, h) = img.dimensions();
+        if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+            return false;
+        }
+        let (sx, sy) = (x as u32, y as u32);
+
+        // An active selection constrains the fill just like the brush.
+        let [bx0, by0, bx1, by1] = self
+            .selection
+            .unwrap_or([0, 0, w.saturating_sub(1), h.saturating_sub(1)]);
+        if sx < bx0 || sx > bx1 || sy < by0 || sy > by1 {
+            return false;
+        }
+
+        let seed = *img.get_pixel(sx, sy);
+        let c = self.draw_color;
+        let new = image::Rgba([c.r(), c.g(), c.b(), 255]);
+        if seed == new {
+            return false;
+        }
+
+        // Tolerance is a percentage of the maximum RGB distance.
+        let tol = self.settings.fill_tolerance as f32 / 100.0 * 441.673;
+        let matches = move |p: &image::Rgba<u8>| -> bool {
+            if (p.0[3] == 0) != (seed.0[3] == 0) {
+                return false;
+            }
+            if seed.0[3] == 0 {
+                return true;
+            }
+            let dr = p.0[0] as f32 - seed.0[0] as f32;
+            let dg = p.0[1] as f32 - seed.0[1] as f32;
+            let db = p.0[2] as f32 - seed.0[2] as f32;
+            (dr * dr + dg * dg + db * db).sqrt() <= tol
+        };
+
+        self.push_undo();
+        let Some(img) = self.result.as_mut() else { return false };
+
+        if global {
+            for y in by0..=by1 {
+                for x in bx0..=bx1 {
+                    if matches(img.get_pixel(x, y)) {
+                        img.put_pixel(x, y, new);
+                    }
+                }
+            }
+        } else {
+            let wi = w as usize;
+            let mut seen = vec![false; wi * h as usize];
+            let mut queue = std::collections::VecDeque::new();
+            seen[sy as usize * wi + sx as usize] = true;
+            queue.push_back((sx, sy));
+            while let Some((cx, cy)) = queue.pop_front() {
+                if !matches(img.get_pixel(cx, cy)) {
+                    continue;
+                }
+                img.put_pixel(cx, cy, new);
+                let mut visit = |nx: u32, ny: u32| {
+                    let idx = ny as usize * wi + nx as usize;
+                    if !seen[idx] {
+                        seen[idx] = true;
+                        queue.push_back((nx, ny));
+                    }
+                };
+                if cx > bx0 {
+                    visit(cx - 1, cy);
+                }
+                if cx < bx1 {
+                    visit(cx + 1, cy);
+                }
+                if cy > by0 {
+                    visit(cx, cy - 1);
+                }
+                if cy < by1 {
+                    visit(cx, cy + 1);
+                }
+            }
+        }
+
+        self.edited = true;
+        true
+    }
+
     /// Paints a continuous stroke segment so fast mouse moves leave no gaps.
     fn paint_line(&mut self, from: (i32, i32), to: (i32, i32)) {
         let (dx, dy) = (to.0 - from.0, to.1 - from.1);
@@ -396,8 +494,17 @@ impl RepixApp {
             ui.add_enabled_ui(enabled, |ui| {
                 ui.selectable_value(&mut self.tool, Tool::Draw, "✏ Draw");
                 ui.selectable_value(&mut self.tool, Tool::Erase, "◻ Erase");
+                ui.selectable_value(&mut self.tool, Tool::Fill, "▩ Fill");
                 ui.selectable_value(&mut self.tool, Tool::Pick, "💧 Pick");
                 ui.selectable_value(&mut self.tool, Tool::Select, "▭ Select");
+                if self.tool == Tool::Fill {
+                    ui.label("Tol:")
+                        .on_hover_text("How similar a neighboring color must be to get filled");
+                    ui.add(
+                        egui::Slider::new(&mut self.settings.fill_tolerance, 0..=100)
+                            .suffix("%"),
+                    );
+                }
                 ui.separator();
                 ui.color_edit_button_srgba(&mut self.draw_color);
 
@@ -595,7 +702,7 @@ impl RepixApp {
             // Tool cursor hint.
             if response.hovered() {
                 let cursor = match self.tool {
-                    Tool::Draw | Tool::Erase => egui::CursorIcon::Crosshair,
+                    Tool::Draw | Tool::Erase | Tool::Fill => egui::CursorIcon::Crosshair,
                     Tool::Pick => egui::CursorIcon::PointingHand,
                     Tool::Select => egui::CursorIcon::Cell,
                 };
@@ -666,6 +773,22 @@ impl RepixApp {
                 }
                 let ctx = ui.ctx().clone();
                 self.refresh_texture(&ctx);
+            }
+            Tool::Fill => {
+                if response.clicked() || response.drag_started() {
+                    let global = ui.input(|i| i.modifiers.command);
+                    let (fx, fy) = clamp_px(px);
+                    if self.fill(fx as i32, fy as i32, global) {
+                        let ctx = ui.ctx().clone();
+                        self.refresh_texture(&ctx);
+                        self.refresh_swatches();
+                        self.status = if global {
+                            "Filled every matching pixel (Ctrl+click)".into()
+                        } else {
+                            "Filled connected area — Ctrl+click fills all matching pixels".into()
+                        };
+                    }
+                }
             }
             Tool::Pick => {
                 if response.clicked() || response.drag_started() {

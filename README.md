@@ -61,10 +61,18 @@ colors).
 - **Dithering** — optional Floyd–Steinberg error diffusion for smooth gradients
   in a limited palette. Error never bleeds across transparent pixels, so the
   silhouette stays clean.
-- **Built-in pixel editor** — Draw, Erase, Pick (eyedropper), and a rectangular
-  Select tool. Selection constrains painting and can be cleared with **Del**;
-  **Esc** deselects. Full-color picker plus swatches auto-generated from the
-  image. **Ctrl+Z** undoes up to 64 steps. Optional pixel **Grid** overlay.
+- **Built-in pixel editor** — Draw, Erase, **Fill** (paint bucket), Pick
+  (eyedropper), and a rectangular Select tool. Selection constrains every tool
+  and can be cleared with **Del**; **Esc** deselects. Full-color picker plus
+  swatches auto-generated from the image. **Ctrl+Z** undoes up to 64 steps.
+  Optional pixel **Grid** overlay.
+- **Paint bucket with tolerance** — Fill recolors the connected area you click;
+  a **Tol** slider controls how similar neighboring colors must be to be
+  included (useful on unquantized photos where no two pixels match exactly).
+  **Ctrl+click** recolors every matching pixel in the image instead of only the
+  connected region. Transparency counts as its own color, so filling the
+  background never bleeds into the object — and you can fill the transparent
+  background with a solid color in one click.
 - **Settings persistence** — resolution, export folder, and all toggles are
   remembered between runs.
 - **Command-line mode** — batch-process without opening the GUI (see below).
@@ -89,6 +97,24 @@ self-contained and can be run or moved anywhere on its own.
 3. Optionally enable **Limit colors** (and **Dither**).
 4. Touch up pixels with the editor tools if you like.
 5. Press **Save PNG**. Output always uses `.png` to preserve transparency.
+
+Editor tools and shortcuts:
+
+| Tool / key | Action |
+|------------|--------|
+| **✏ Draw** | Paint pixels with the current color |
+| **◻ Erase** | Make pixels transparent |
+| **▩ Fill** | Bucket-fill the connected clicked color (**Ctrl+click** = all matching pixels; **Tol** slider sets color similarity) |
+| **💧 Pick** | Eyedropper — grabs a pixel's color and switches to Draw |
+| **▭ Select** | Rectangular selection; constrains all other tools |
+| **Del** | Erase the selection |
+| **Esc** | Deselect |
+| **Ctrl+Z** | Undo (up to 64 steps) |
+| **Ctrl+V** | Paste an image from the clipboard |
+
+Manual edits are applied on top of the processed result. Changing the
+resolution, threshold, or loading a new image reprocesses from the source and
+discards them — the status bar says so when it happens.
 
 Output file names:
 
