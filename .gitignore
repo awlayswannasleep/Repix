@@ -3,3 +3,11 @@
 
 # Generated installer (build artifact of installer/repix.iss)
 /installer/RepixSetup-*.exe
+
+# Windows / editor cruft
+desktop.ini
+Thumbs.db
+.DS_Store
+*.swp
+.vscode/
+.idea/
