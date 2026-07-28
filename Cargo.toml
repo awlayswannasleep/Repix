@@ -1,6 +1,6 @@
 [package]
 name = "repix"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Lightweight image downscaler with CPU background removal and a built-in pixel editor"
 license = "GPL-3.0-or-later"
@@ -26,6 +26,8 @@ ndarray = "0.16"
 arboard = "3"
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+glob = "0.3"
 chrono = "0.4"
 
 [target.'cfg(windows)'.dependencies]
