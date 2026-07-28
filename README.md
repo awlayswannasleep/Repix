@@ -111,6 +111,7 @@ Editor tools and shortcuts:
 | **◻ Erase** | Make pixels transparent |
 | **▩ Fill** | Bucket-fill the connected clicked color (**Ctrl+click** = all matching pixels; **Tol** slider sets color similarity) |
 | **💧 Pick** | Eyedropper — grabs a pixel's color and switches to Draw |
+| **Right-click** | Pick the color under the cursor — works with any tool, never switches tools |
 | **▭ Select** | Rectangular selection; constrains all other tools |
 | **Del** | Erase the selection |
 | **Esc** | Deselect |

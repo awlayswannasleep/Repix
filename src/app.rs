@@ -799,6 +799,23 @@ impl RepixApp {
                 y.clamp(0, ih as i32 - 1) as u32,
             )
         };
+        // Right mouse button always picks the color under the cursor —
+        // any tool, press or drag — and never switches tools or paints.
+        if ui.input(|i| i.pointer.button_down(egui::PointerButton::Secondary)) {
+            if let Some(hover) = response.hover_pos() {
+                let (x, y) = clamp_px(pos_to_px(hover));
+                if let Some(img) = self.result.as_ref() {
+                    let p = img.get_pixel(x, y);
+                    if p.0[3] > 0 {
+                        self.draw_color = egui::Color32::from_rgb(p.0[0], p.0[1], p.0[2]);
+                        self.status =
+                            format!("Picked #{:02X}{:02X}{:02X}", p.0[0], p.0[1], p.0[2]);
+                    }
+                }
+            }
+            return;
+        }
+
         let Some(pos) = response.interact_pointer_pos() else {
             if response.drag_stopped() {
                 self.last_paint = None;
