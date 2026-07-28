@@ -100,6 +100,8 @@ pub struct RepixApp {
     last_paint: Option<(i32, i32)>,
     swatches: Vec<egui::Color32>,
     paste_was_down: bool,
+    /// User-chosen output base name; empty = auto from source.
+    custom_name: String,
 }
 
 impl RepixApp {
@@ -133,6 +135,7 @@ impl RepixApp {
             last_paint: None,
             swatches: Vec::new(),
             paste_was_down: false,
+            custom_name: String::new(),
         }
     }
 
@@ -153,6 +156,7 @@ impl RepixApp {
 
     fn submit_image(&mut self, img: RgbaImage, source: Source) {
         self.source = Some(source);
+        self.custom_name.clear();
         self.processing = true;
         self.warn_discarded = self.edited;
         self.status = "Processing...".into();
@@ -416,14 +420,42 @@ impl RepixApp {
         self.status = "Selection erased".into();
     }
 
+    /// The typed-in base name, cleaned of characters Windows forbids in
+    /// file names. Empty input (or nothing valid left) means auto-naming.
+    fn sanitized_custom_name(&self) -> Option<String> {
+        let t = self.custom_name.trim();
+        if t.is_empty() {
+            return None;
+        }
+        let t = if t.to_ascii_lowercase().ends_with(".png") {
+            &t[..t.len() - 4]
+        } else {
+            t
+        };
+        let cleaned: String = t
+            .chars()
+            .filter(|c| !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') && !c.is_control())
+            .collect();
+        let cleaned = cleaned.trim().trim_end_matches('.').trim();
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned.to_string())
+        }
+    }
+
     fn output_path(&self) -> PathBuf {
-        let res = self.settings.target_size;
-        let base = match &self.source {
-            Some(Source::File(stem)) => format!("{stem}_{res}x{res}"),
-            _ => format!(
-                "clipboard_{}_{res}x{res}",
-                chrono::Local::now().format("%Y%m%d_%H%M%S")
-            ),
+        let base = if let Some(name) = self.sanitized_custom_name() {
+            name
+        } else {
+            let res = self.settings.target_size;
+            match &self.source {
+                Some(Source::File(stem)) => format!("{stem}_{res}x{res}"),
+                _ => format!(
+                    "clipboard_{}_{res}x{res}",
+                    chrono::Local::now().format("%Y%m%d_%H%M%S")
+                ),
+            }
         };
         let dir = &self.settings.export_dir;
         let mut path = dir.join(format!("{base}.png"));
@@ -622,6 +654,22 @@ impl RepixApp {
                 {
                     self.settings.export_dir = dir;
                 }
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("File name:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.custom_name)
+                    .hint_text("auto")
+                    .desired_width(140.0),
+            );
+            if self.result.is_some() {
+                let path_text = format!("→ {}", self.output_path().display());
+                ui.add(
+                    egui::Label::new(egui::RichText::new(path_text).monospace().weak())
+                        .truncate(),
+                );
             }
         });
 

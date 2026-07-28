@@ -123,6 +123,9 @@ discards them — the status bar says so when it happens.
 
 Output file names:
 
+- Type a base name in the **File name** field (next to the export folder) to
+  override the auto name — the resolved path previews live, no dialogs.
+  Characters Windows forbids are stripped; a typed `.png` extension is fine.
 - From a file: `<original-name>_<res>x<res>.png` (e.g. `banana_64x64.png`).
 - From the clipboard: `clipboard_YYYYMMDD_HHMMSS_<res>x<res>.png`.
 - Name collisions get a numeric suffix (`_1`, `_2`, …) — nothing is overwritten.
