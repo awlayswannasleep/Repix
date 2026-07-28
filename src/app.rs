@@ -144,6 +144,10 @@ impl RepixApp {
             limit_colors: self.settings.limit_colors,
             color_count: self.settings.color_count,
             dither: self.settings.dither,
+            flood: true,
+            bg_color: None,
+            bg_tolerance: processor::DEFAULT_BG_TOLERANCE,
+            bg_uniformity: processor::DEFAULT_BG_UNIFORMITY,
         }
     }
 

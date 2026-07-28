@@ -3,15 +3,16 @@ use image::RgbaImage;
 
 /// Reduces the image to at most `max_colors` opaque colors using median cut,
 /// optionally with Floyd–Steinberg dithering. Fully transparent pixels are
-/// left untouched and excluded from palette building.
-pub fn limit_colors(img: &mut RgbaImage, max_colors: u32, dither: bool) {
+/// left untouched and excluded from palette building. Returns the palette
+/// that was applied (empty when the image had no opaque pixels).
+pub fn limit_colors(img: &mut RgbaImage, max_colors: u32, dither: bool) -> Vec<[u8; 3]> {
     let pixels: Vec<[u8; 3]> = img
         .pixels()
         .filter(|p| p.0[3] != 0)
         .map(|p| [p.0[0], p.0[1], p.0[2]])
         .collect();
     if pixels.is_empty() {
-        return;
+        return Vec::new();
     }
 
     let palette = median_cut(pixels, max_colors.max(2) as usize);
@@ -20,6 +21,7 @@ pub fn limit_colors(img: &mut RgbaImage, max_colors: u32, dither: bool) {
     } else {
         apply_nearest(img, &palette);
     }
+    palette
 }
 
 fn median_cut(pixels: Vec<[u8; 3]>, max_colors: usize) -> Vec<[u8; 3]> {

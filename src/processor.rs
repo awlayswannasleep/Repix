@@ -8,6 +8,11 @@ use ort::session::{builder::GraphOptimizationLevel, Session};
 const MODEL_BYTES: &[u8] = include_bytes!("../assets/u2netp.onnx");
 const MODEL_INPUT_SIZE: u32 = 320;
 
+/// Default max RGB euclidean distance for a pixel to count as "background colored".
+pub const DEFAULT_BG_TOLERANCE: f32 = 60.0;
+/// Default fraction of border pixels that must match the dominant color.
+pub const DEFAULT_BG_UNIFORMITY: f32 = 0.65;
+
 /// Snapshot of the UI settings that affect processing.
 #[derive(Clone, Copy)]
 pub struct ProcSettings {
@@ -18,6 +23,44 @@ pub struct ProcSettings {
     pub limit_colors: bool,
     pub color_count: u32,
     pub dither: bool,
+    /// Anchor removal to a detected (or forced) uniform backdrop.
+    pub flood: bool,
+    /// Forced uniform-backdrop color; skips border auto-detection.
+    pub bg_color: Option<[u8; 3]>,
+    /// Max RGB distance for a pixel to count as "background colored".
+    pub bg_tolerance: f32,
+    /// Fraction of border pixels that must match the dominant color.
+    pub bg_uniformity: f32,
+}
+
+/// Which background-removal path was taken for a processed image.
+#[derive(Clone, Copy, PartialEq)]
+pub enum BgKind {
+    /// Background removal disabled.
+    None,
+    /// Neural mask alone (no uniform backdrop detected).
+    Neural,
+    /// Neural mask anchored to a uniform-backdrop flood fill.
+    Hybrid,
+}
+
+impl BgKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BgKind::None => "none",
+            BgKind::Neural => "neural",
+            BgKind::Hybrid => "hybrid",
+        }
+    }
+}
+
+/// Result of one-shot processing: the image plus report metadata.
+pub struct ProcessReport {
+    pub img: RgbaImage,
+    pub bg: BgKind,
+    /// Palette applied by color limiting, if enabled.
+    pub palette: Option<Vec<[u8; 3]>>,
+    pub duration_ms: u64,
 }
 
 pub enum Job {
@@ -69,8 +112,16 @@ pub fn worker_loop(rx: Receiver<Job>, tx: Sender<JobResult>, ctx: egui::Context)
             continue;
         };
 
-        if settings.remove_bg && cached_flood.is_none() {
-            cached_flood = Some(detect_uniform_bg(img));
+        // Flood detection is cached per image; GUI settings never change the
+        // flood knobs, so retuning keeps the first detection. The CLI is
+        // one-shot and unaffected.
+        if settings.remove_bg && settings.flood && cached_flood.is_none() {
+            cached_flood = Some(detect_uniform_bg(
+                img,
+                settings.bg_tolerance,
+                settings.bg_uniformity,
+                settings.bg_color,
+            ));
         }
 
         if settings.remove_bg && cached_mask.is_none() {
@@ -94,34 +145,62 @@ pub fn worker_loop(rx: Receiver<Job>, tx: Sender<JobResult>, ctx: egui::Context)
         }
 
         let mask = if settings.remove_bg { cached_mask.as_deref() } else { None };
-        let flood = if settings.remove_bg {
+        let flood = if settings.remove_bg && settings.flood {
             cached_flood.as_ref().and_then(|f| f.as_ref())
         } else {
             None
         };
-        let final_img = compose(img, mask, flood, settings);
+        let (final_img, _) = compose(img, mask, flood, settings);
 
         let _ = tx.send(JobResult::Done { final_img });
         ctx.request_repaint();
     }
 }
 
-/// One-shot processing for CLI mode: builds its own session, no caching.
-pub fn process_single(img: &RgbaImage, settings: ProcSettings) -> Result<RgbaImage, String> {
+/// Processing with a caller-owned session so batch runs load the model once.
+pub fn process_with_session(
+    session: Option<&mut Session>,
+    img: &RgbaImage,
+    settings: ProcSettings,
+) -> Result<ProcessReport, String> {
+    let started = std::time::Instant::now();
     let (mask, flood) = if settings.remove_bg {
-        let mut session = build_session().map_err(|e| format!("ONNX init failed: {e}"))?;
-        (Some(segment(&mut session, img)?), detect_uniform_bg(img))
+        let session = session.ok_or("background removal requested without an ONNX session")?;
+        let flood = if settings.flood {
+            detect_uniform_bg(img, settings.bg_tolerance, settings.bg_uniformity, settings.bg_color)
+        } else {
+            None
+        };
+        (Some(segment(session, img)?), flood)
     } else {
         (None, None)
     };
-    Ok(compose(img, mask.as_deref(), flood.as_ref(), settings))
+    let bg = if !settings.remove_bg {
+        BgKind::None
+    } else if flood.is_some() {
+        BgKind::Hybrid
+    } else {
+        BgKind::Neural
+    };
+    let (final_img, palette) = compose(img, mask.as_deref(), flood.as_ref(), settings);
+    Ok(ProcessReport {
+        img: final_img,
+        bg,
+        palette,
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
 }
 
-fn build_session() -> ort::Result<Session> {
-    Session::builder()?
-        .with_optimization_level(GraphOptimizationLevel::Level3)?
-        .with_intra_threads(num_threads())?
+/// Builds the ONNX session. Exposed so the batch CLI loads the model once.
+pub fn build_session() -> Result<Session, String> {
+    Ok(Session::builder()
+        .map_err(|e| e.to_string())?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|e| e.to_string())?
+        .with_intra_threads(num_threads())
+        .map_err(|e| e.to_string())?
         .commit_from_memory(MODEL_BYTES)
+        .map_err(|e| e.to_string())?)
 }
 
 fn num_threads() -> usize {
@@ -186,11 +265,6 @@ pub struct FloodBg {
     color: [f32; 3],
 }
 
-/// Max RGB euclidean distance for a pixel to count as "background colored".
-const BG_TOLERANCE: f32 = 60.0;
-/// Fraction of border pixels that must match the dominant color.
-const BG_UNIFORMITY: f32 = 0.65;
-
 fn color_dist(px: &Rgba<u8>, c: &[f32; 3]) -> f32 {
     let dr = px.0[0] as f32 - c[0];
     let dg = px.0[1] as f32 - c[1];
@@ -201,7 +275,16 @@ fn color_dist(px: &Rgba<u8>, c: &[f32; 3]) -> f32 {
 /// Detects a near-uniform border background and flood-fills it inward.
 /// Returns None when the border is too varied (photos, busy scenes) —
 /// in that case the neural mask alone decides.
-fn detect_uniform_bg(img: &RgbaImage) -> Option<FloodBg> {
+///
+/// `forced` skips detection entirely: the given color is used as the backdrop
+/// regardless of what the border looks like (color-keyed removal anchored to
+/// the image edges).
+fn detect_uniform_bg(
+    img: &RgbaImage,
+    tolerance: f32,
+    uniformity: f32,
+    forced: Option<[u8; 3]>,
+) -> Option<FloodBg> {
     let (w, h) = img.dimensions();
     if w < 3 || h < 3 {
         return None;
@@ -217,24 +300,30 @@ fn detect_uniform_bg(img: &RgbaImage) -> Option<FloodBg> {
         border.push(img.get_pixel(w - 1, y));
     }
 
-    let n = border.len() as f32;
-    let mut mean = [0f32; 3];
-    for px in &border {
-        for c in 0..3 {
-            mean[c] += px.0[c] as f32;
-        }
-    }
-    for c in mean.iter_mut() {
-        *c /= n;
-    }
+    let mean = match forced {
+        Some([r, g, b]) => [r as f32, g as f32, b as f32],
+        None => {
+            let n = border.len() as f32;
+            let mut mean = [0f32; 3];
+            for px in &border {
+                for c in 0..3 {
+                    mean[c] += px.0[c] as f32;
+                }
+            }
+            for c in mean.iter_mut() {
+                *c /= n;
+            }
 
-    let matching = border
-        .iter()
-        .filter(|px| color_dist(px, &mean) <= BG_TOLERANCE)
-        .count() as f32;
-    if matching / n < BG_UNIFORMITY {
-        return None;
-    }
+            let matching = border
+                .iter()
+                .filter(|px| color_dist(px, &mean) <= tolerance)
+                .count() as f32;
+            if matching / n < uniformity {
+                return None;
+            }
+            mean
+        }
+    };
 
     // BFS from every matching border pixel across background-colored pixels.
     let wi = w as usize;
@@ -242,7 +331,7 @@ fn detect_uniform_bg(img: &RgbaImage) -> Option<FloodBg> {
     let mut queue = std::collections::VecDeque::new();
     let push = |x: u32, y: u32, map: &mut Vec<bool>, queue: &mut std::collections::VecDeque<(u32, u32)>| {
         let idx = y as usize * wi + x as usize;
-        if !map[idx] && color_dist(img.get_pixel(x, y), &mean) <= BG_TOLERANCE {
+        if !map[idx] && color_dist(img.get_pixel(x, y), &mean) <= tolerance {
             map[idx] = true;
             queue.push_back((x, y));
         }
@@ -296,7 +385,8 @@ fn sample_mask(mask: &[f32], u: f32, v: f32) -> f32 {
 
 /// Applies the mask (hard threshold) at full resolution, then downscales
 /// with nearest-neighbor into a centered square canvas with transparent
-/// padding. Alpha is binarized so pixel-art edges stay crisp.
+/// padding. Alpha is binarized so pixel-art edges stay crisp. Returns the
+/// canvas plus the palette when color limiting was applied.
 ///
 /// When a uniform backdrop was detected (`flood`), removal is anchored to
 /// it: the flood-filled region always goes, and the neural mask may only
@@ -307,7 +397,7 @@ fn compose(
     mask: Option<&[f32]>,
     flood: Option<&FloodBg>,
     settings: ProcSettings,
-) -> RgbaImage {
+) -> (RgbaImage, Option<Vec<[u8; 3]>>) {
     let (w, h) = img.dimensions();
 
     let mut cut = img.clone();
@@ -321,7 +411,7 @@ fn compose(
             let remove = match flood {
                 Some(f) => {
                     f.map[y as usize * wi + x as usize]
-                        || (nn_bg && color_dist(px, &f.color) <= BG_TOLERANCE)
+                        || (nn_bg && color_dist(px, &f.color) <= settings.bg_tolerance)
                 }
                 None => nn_bg,
             };
@@ -351,8 +441,14 @@ fn compose(
         canvas.put_pixel(ox + x, oy + y, p);
     }
 
-    if settings.limit_colors {
-        crate::quantize::limit_colors(&mut canvas, settings.color_count, settings.dither);
-    }
-    canvas
+    let palette = if settings.limit_colors {
+        Some(crate::quantize::limit_colors(
+            &mut canvas,
+            settings.color_count,
+            settings.dither,
+        ))
+    } else {
+        None
+    };
+    (canvas, palette)
 }
