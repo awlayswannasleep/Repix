@@ -6,6 +6,7 @@ use eframe::egui;
 use image::RgbaImage;
 
 use crate::clipboard;
+use crate::icons::{self, Icon};
 use crate::processor::{self, Job, JobResult, ProcSettings};
 
 const RESOLUTIONS: [u32; 5] = [16, 32, 64, 128, 256];
@@ -102,6 +103,13 @@ pub struct RepixApp {
     paste_was_down: bool,
     /// User-chosen output base name; empty = auto from source.
     custom_name: String,
+    // --- canvas view ---
+    /// 1.0 = the sprite fits the preview square; higher zooms in.
+    zoom: f32,
+    /// Offset of the zoomed view from the centered fit, in points.
+    pan: egui::Vec2,
+    /// True while the middle button is dragging the view.
+    panning: bool,
 }
 
 impl RepixApp {
@@ -115,6 +123,17 @@ impl RepixApp {
         let (result_tx, result_rx) = std::sync::mpsc::channel();
         let ctx = cc.egui_ctx.clone();
         std::thread::spawn(move || processor::worker_loop(job_rx, result_tx, ctx));
+
+        // The canvas colors below are hand-picked dark grays, so pin the theme
+        // instead of following the system — and paint the window frame in the
+        // same gray, which only works once the theme is known.
+        cc.egui_ctx.set_theme(egui::Theme::Dark);
+        let style = cc.egui_ctx.style();
+        crate::chrome::tint_titlebar(
+            cc,
+            style.visuals.panel_fill,
+            style.visuals.strong_text_color(),
+        );
 
         Self {
             settings,
@@ -136,7 +155,16 @@ impl RepixApp {
             swatches: Vec::new(),
             paste_was_down: false,
             custom_name: String::new(),
+            zoom: 1.0,
+            pan: egui::Vec2::ZERO,
+            panning: false,
         }
+    }
+
+    /// Back to the centered fit — a new image invalidates any zoomed view.
+    fn reset_view(&mut self) {
+        self.zoom = 1.0;
+        self.pan = egui::Vec2::ZERO;
     }
 
     fn proc_settings(&self) -> ProcSettings {
@@ -157,6 +185,7 @@ impl RepixApp {
     fn submit_image(&mut self, img: RgbaImage, source: Source) {
         self.source = Some(source);
         self.custom_name.clear();
+        self.reset_view();
         self.processing = true;
         self.warn_discarded = self.edited;
         self.status = "Processing...".into();
@@ -528,11 +557,11 @@ impl RepixApp {
         ui.horizontal_wrapped(|ui| {
             let enabled = self.result.is_some();
             ui.add_enabled_ui(enabled, |ui| {
-                ui.selectable_value(&mut self.tool, Tool::Draw, "✏ Draw");
-                ui.selectable_value(&mut self.tool, Tool::Erase, "◻ Erase");
-                ui.selectable_value(&mut self.tool, Tool::Fill, "▩ Fill");
-                ui.selectable_value(&mut self.tool, Tool::Pick, "💧 Pick");
-                ui.selectable_value(&mut self.tool, Tool::Select, "▭ Select");
+                tool_button(ui, &mut self.tool, Tool::Draw, Icon::Pencil, "Draw");
+                tool_button(ui, &mut self.tool, Tool::Erase, Icon::Eraser, "Erase");
+                tool_button(ui, &mut self.tool, Tool::Fill, Icon::Bucket, "Fill");
+                tool_button(ui, &mut self.tool, Tool::Pick, Icon::Dropper, "Pick");
+                tool_button(ui, &mut self.tool, Tool::Select, Icon::Marquee, "Select");
                 if self.tool == Tool::Fill {
                     ui.label("Tol:")
                         .on_hover_text("How similar a neighboring color must be to get filled");
@@ -685,22 +714,46 @@ impl RepixApp {
             egui::vec2(avail.x, side),
             egui::Sense::click_and_drag(),
         );
-        let square = egui::Rect::from_center_size(rect.center(), egui::vec2(side, side));
+        // `fit` is the sprite at 100%: a square centered in the preview area.
+        // Zoom and pan move away from it, so `view` is where the sprite
+        // actually lands this frame — everything else derives from it.
+        let fit = egui::Rect::from_center_size(rect.center(), egui::vec2(side, side));
+        self.handle_view_input(ui, &response, rect, fit);
+        let view =
+            egui::Rect::from_center_size(fit.center() + self.pan, fit.size() * self.zoom);
+        // Once zoomed the sprite reaches past the preview area, so paint it
+        // through a painter clipped to that area instead of the whole panel.
+        let painter = ui.painter_at(rect);
 
-        paint_checkerboard(ui.painter(), square);
+        // One sprite pixel on screen — the unit the checkerboard and the grid
+        // both measure themselves in.
+        let pixel = self
+            .result
+            .as_ref()
+            .map(|r| view.width() / r.width() as f32)
+            .unwrap_or(0.0);
+        // With no sprite there is no grid to follow, so keep the roomier
+        // default squares of the empty canvas.
+        let checker = if pixel > 0.0 {
+            checker_cell(pixel)
+        } else {
+            EMPTY_CHECKER
+        };
+        paint_checkerboard(&painter, view, rect, checker);
 
         if let Some(tex) = &self.preview {
-            ui.painter().image(
+            painter.image(
                 tex.id(),
-                square,
+                view,
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                 egui::Color32::WHITE,
             );
         } else {
-            ui.painter().text(
-                square.center(),
+            painter.text(
+                fit.center(),
                 egui::Align2::CENTER_CENTER,
-                "Drop image here\nor press Ctrl+V",
+                "Drop image here
+or press Ctrl+V",
                 egui::FontId::proportional(18.0),
                 ui.visuals().weak_text_color(),
             );
@@ -708,42 +761,42 @@ impl RepixApp {
 
         let img_size = self.result.as_ref().map(|r| r.dimensions());
         if let Some((iw, ih)) = img_size {
-            let cell = square.width() / iw as f32;
+            let cell = pixel;
 
             // Pixel grid (only when cells are big enough to matter).
             if self.settings.show_grid && cell >= 5.0 {
                 let stroke =
                     egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(128, 128, 128, 40));
                 for i in 1..iw {
-                    let x = square.min.x + i as f32 * cell;
-                    ui.painter()
-                        .line_segment([egui::pos2(x, square.min.y), egui::pos2(x, square.max.y)], stroke);
+                    let x = view.min.x + i as f32 * cell;
+                    painter
+                        .line_segment([egui::pos2(x, view.min.y), egui::pos2(x, view.max.y)], stroke);
                 }
                 for i in 1..ih {
-                    let y = square.min.y + i as f32 * cell;
-                    ui.painter()
-                        .line_segment([egui::pos2(square.min.x, y), egui::pos2(square.max.x, y)], stroke);
+                    let y = view.min.y + i as f32 * cell;
+                    painter
+                        .line_segment([egui::pos2(view.min.x, y), egui::pos2(view.max.x, y)], stroke);
                 }
             }
 
-            self.handle_canvas_input(ui, &response, square, iw, ih);
+            self.handle_canvas_input(ui, &response, view, iw, ih);
 
             // Selection overlay (committed or in progress).
             if let Some([x0, y0, x1, y1]) = self.selection {
                 let sel_rect = egui::Rect::from_min_max(
-                    egui::pos2(square.min.x + x0 as f32 * cell, square.min.y + y0 as f32 * cell),
+                    egui::pos2(view.min.x + x0 as f32 * cell, view.min.y + y0 as f32 * cell),
                     egui::pos2(
-                        square.min.x + (x1 + 1) as f32 * cell,
-                        square.min.y + (y1 + 1) as f32 * cell,
+                        view.min.x + (x1 + 1) as f32 * cell,
+                        view.min.y + (y1 + 1) as f32 * cell,
                     ),
                 );
-                ui.painter().rect_stroke(
+                painter.rect_stroke(
                     sel_rect,
                     0.0,
                     egui::Stroke::new(2.0_f32, egui::Color32::BLACK),
                     egui::StrokeKind::Outside,
                 );
-                ui.painter().rect_stroke(
+                painter.rect_stroke(
                     sel_rect,
                     0.0,
                     egui::Stroke::new(1.0_f32, egui::Color32::WHITE),
@@ -753,28 +806,91 @@ impl RepixApp {
 
             // Tool cursor hint.
             if response.hovered() {
-                let cursor = match self.tool {
-                    Tool::Draw | Tool::Erase | Tool::Fill => egui::CursorIcon::Crosshair,
-                    Tool::Pick => egui::CursorIcon::PointingHand,
-                    Tool::Select => egui::CursorIcon::Cell,
+                let cursor = if self.panning {
+                    egui::CursorIcon::Grabbing
+                } else {
+                    match self.tool {
+                        Tool::Draw | Tool::Erase | Tool::Fill => egui::CursorIcon::Crosshair,
+                        Tool::Pick => egui::CursorIcon::PointingHand,
+                        Tool::Select => egui::CursorIcon::Cell,
+                    }
                 };
                 ui.ctx().set_cursor_icon(cursor);
             }
         }
 
-        if self.processing {
-            ui.painter().rect_filled(
-                square,
-                0.0,
-                egui::Color32::from_black_alpha(96),
+        // Zoom read-out: only worth the pixels when the view is not the fit.
+        if self.zoom > 1.001 {
+            painter.text(
+                rect.left_top() + egui::vec2(6.0, 4.0),
+                egui::Align2::LEFT_TOP,
+                format!("{:.0}%", self.zoom * 100.0),
+                egui::FontId::proportional(12.0),
+                ui.visuals().weak_text_color(),
             );
-            ui.painter().text(
-                square.center(),
+        }
+
+        if self.processing {
+            painter.rect_filled(rect, 0.0, egui::Color32::from_black_alpha(96));
+            painter.text(
+                rect.center(),
                 egui::Align2::CENTER_CENTER,
                 "Processing...",
                 egui::FontId::proportional(20.0),
                 egui::Color32::WHITE,
             );
+        }
+    }
+
+    /// Mouse wheel zooms toward the cursor, the middle button drags the view.
+    /// Both are view-only: no tool ever sees them.
+    fn handle_view_input(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        rect: egui::Rect,
+        fit: egui::Rect,
+    ) {
+        const MIN_ZOOM: f32 = 1.0;
+        const MAX_ZOOM: f32 = 32.0;
+        /// How far past its own edge the sprite may be dragged.
+        const OVERSCROLL: f32 = 0.25;
+
+        if self.result.is_none() {
+            self.reset_view();
+            self.panning = false;
+            return;
+        }
+
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        if response.hovered() && scroll != 0.0 {
+            let old = self.zoom;
+            let new = (old * (scroll * 0.0025).exp()).clamp(MIN_ZOOM, MAX_ZOOM);
+            if new != old {
+                // Keep whatever pixel is under the cursor pinned to the cursor.
+                let anchor = response.hover_pos().unwrap_or(rect.center());
+                let center = fit.center() + self.pan;
+                self.pan += (anchor - center) * (1.0 - new / old);
+                self.zoom = new;
+            }
+        }
+
+        self.panning = response.dragged_by(egui::PointerButton::Middle);
+        if self.panning {
+            self.pan += response.drag_delta();
+        }
+
+        if self.zoom <= MIN_ZOOM {
+            // At the fit there is nothing to pan to, so snap back to centered.
+            self.pan = egui::Vec2::ZERO;
+        } else {
+            let viewed = fit.size() * self.zoom;
+            let limit = egui::vec2(
+                ((viewed.x - rect.width()) * 0.5).max(0.0) + rect.width() * OVERSCROLL,
+                ((viewed.y - rect.height()) * 0.5).max(0.0) + rect.height() * OVERSCROLL,
+            );
+            self.pan.x = self.pan.x.clamp(-limit.x, limit.x);
+            self.pan.y = self.pan.y.clamp(-limit.y, limit.y);
         }
     }
 }
@@ -784,13 +900,20 @@ impl RepixApp {
         &mut self,
         ui: &egui::Ui,
         response: &egui::Response,
-        square: egui::Rect,
+        view: egui::Rect,
         iw: u32,
         ih: u32,
     ) {
+        // The middle button belongs to the view, never to a tool.
+        if self.panning {
+            self.last_paint = None;
+            self.sel_anchor = None;
+            return;
+        }
+
         let pos_to_px = |pos: egui::Pos2| -> (i32, i32) {
-            let x = ((pos.x - square.min.x) / square.width() * iw as f32).floor() as i32;
-            let y = ((pos.y - square.min.y) / square.height() * ih as f32).floor() as i32;
+            let x = ((pos.x - view.min.x) / view.width() * iw as f32).floor() as i32;
+            let y = ((pos.y - view.min.y) / view.height() * ih as f32).floor() as i32;
             (x, y)
         };
         let clamp_px = |(x, y): (i32, i32)| -> (u32, u32) {
@@ -802,7 +925,7 @@ impl RepixApp {
         // Right mouse button always picks the color under the cursor —
         // any tool, press or drag — and never switches tools or paints.
         if ui.input(|i| i.pointer.button_down(egui::PointerButton::Secondary)) {
-            if let Some(hover) = response.hover_pos() {
+            if let Some(hover) = response.hover_pos().filter(|p| view.contains(*p)) {
                 let (x, y) = clamp_px(pos_to_px(hover));
                 if let Some(img) = self.result.as_ref() {
                     let p = img.get_pixel(x, y);
@@ -823,20 +946,29 @@ impl RepixApp {
             }
             return;
         };
+        let started = response.drag_started_by(egui::PointerButton::Primary) || response.clicked();
+        let dragged = response.dragged_by(egui::PointerButton::Primary);
+        let stopped = response.drag_stopped_by(egui::PointerButton::Primary);
+        // Zoomed out of the sprite there is empty canvas around it; a stroke
+        // must begin on the sprite itself, though it may wander off while held.
+        if started && !view.contains(pos) {
+            self.sel_anchor = None;
+            return;
+        }
         let px = pos_to_px(pos);
 
         match self.tool {
             Tool::Draw | Tool::Erase => {
-                if response.drag_started() || response.clicked() {
+                if started {
                     self.push_undo();
                     self.paint_px(px.0, px.1);
                     self.last_paint = Some(px);
-                } else if response.dragged() {
+                } else if dragged {
                     let from = self.last_paint.unwrap_or(px);
                     self.paint_line(from, px);
                     self.last_paint = Some(px);
                 }
-                if response.drag_stopped() {
+                if stopped {
                     self.last_paint = None;
                     self.refresh_swatches();
                 }
@@ -844,7 +976,7 @@ impl RepixApp {
                 self.refresh_texture(&ctx);
             }
             Tool::Fill => {
-                if response.clicked() || response.drag_started() {
+                if started {
                     let global = ui.input(|i| i.modifiers.command);
                     let (fx, fy) = clamp_px(px);
                     if self.fill(fx as i32, fy as i32, global) {
@@ -860,7 +992,7 @@ impl RepixApp {
                 }
             }
             Tool::Pick => {
-                if response.clicked() || response.drag_started() {
+                if started {
                     let (x, y) = clamp_px(px);
                     if let Some(img) = self.result.as_ref() {
                         let p = img.get_pixel(x, y);
@@ -876,7 +1008,7 @@ impl RepixApp {
                 }
             }
             Tool::Select => {
-                if response.drag_started() {
+                if response.drag_started_by(egui::PointerButton::Primary) {
                     self.sel_anchor = Some(clamp_px(px));
                     self.selection = None;
                 }
@@ -889,7 +1021,7 @@ impl RepixApp {
                         ay.max(cy),
                     ]);
                 }
-                if response.drag_stopped() {
+                if stopped {
                     self.sel_anchor = None;
                     if let Some([x0, y0, x1, y1]) = self.selection {
                         self.status = format!(
@@ -922,23 +1054,121 @@ fn ctrl_v_down() -> bool {
     false
 }
 
-fn paint_checkerboard(painter: &egui::Painter, rect: egui::Rect) {
-    const CELL: f32 = 12.0;
+/// A `selectable_value` that leads with a vector icon instead of a glyph —
+/// egui has no built-in for that, and the emoji it used to draw were three
+/// near-identical squares.
+fn tool_button(
+    ui: &mut egui::Ui,
+    current: &mut Tool,
+    tool: Tool,
+    icon: Icon,
+    label: &str,
+) -> egui::Response {
+    const ICON_SIDE: f32 = 18.0;
+    const ICON_GAP: f32 = 6.0;
+
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, egui::Color32::PLACEHOLDER);
+    let padding = ui.spacing().button_padding;
+    let desired = egui::vec2(
+        padding.x * 2.0 + ICON_SIDE + ICON_GAP + galley.size().x,
+        (padding.y * 2.0 + galley.size().y.max(ICON_SIDE)).max(ui.spacing().interact_size.y),
+    );
+
+    let (rect, mut response) = ui.allocate_at_least(desired, egui::Sense::click());
+    let selected = *current == tool;
+    if response.clicked() && !selected {
+        *current = tool;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            label,
+        )
+    });
+
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact_selectable(&response, selected);
+        if selected || response.hovered() || response.has_focus() {
+            ui.painter().rect(
+                rect.expand(visuals.expansion),
+                visuals.corner_radius,
+                visuals.weak_bg_fill,
+                visuals.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.min.x + padding.x + ICON_SIDE / 2.0, rect.center().y),
+            egui::vec2(ICON_SIDE, ICON_SIDE),
+        );
+        icons::paint(ui.painter(), icon_rect, icon, visuals.text_color());
+        let text_pos = egui::pos2(
+            icon_rect.max.x + ICON_GAP,
+            rect.center().y - galley.size().y / 2.0,
+        );
+        ui.painter().galley(text_pos, galley, visuals.text_color());
+    }
+
+    response
+}
+
+/// Checker square of the empty canvas, in points.
+const EMPTY_CHECKER: f32 = 12.0;
+
+/// Smallest transparency square worth drawing, in points: below this the
+/// checkerboard turns into noise, so cells cover several sprite pixels instead.
+const MIN_CHECKER: f32 = 6.0;
+
+/// Checker size for a sprite whose pixels are `pixel` points wide: always a
+/// whole number of sprite pixels, so the pattern lines up with the pixel grid
+/// and zooms along with it instead of sitting still in screen space.
+fn checker_cell(pixel: f32) -> f32 {
+    if !(pixel > 0.0) {
+        return MIN_CHECKER;
+    }
+    let mut cell = pixel;
+    while cell < MIN_CHECKER {
+        cell *= 2.0;
+    }
+    cell
+}
+
+/// Paints the transparency checkerboard of `view`, clipped to `clip`.
+///
+/// The pattern is anchored to `view.min` — the sprite's own top-left corner —
+/// so zooming and panning carry it along with the pixels it sits behind.
+fn paint_checkerboard(painter: &egui::Painter, view: egui::Rect, clip: egui::Rect, cell: f32) {
     let light = egui::Color32::from_gray(70);
     let dark = egui::Color32::from_gray(52);
-    painter.rect_filled(rect, 2.0, dark);
+    let area = view.intersect(clip);
+    if !area.is_positive() {
+        return;
+    }
+    painter.rect_filled(area, 2.0, dark);
 
-    let cols = (rect.width() / CELL).ceil() as i32;
-    let rows = (rect.height() / CELL).ceil() as i32;
+    // Only the cells that actually reach the visible area: zoomed in far
+    // enough, the full pattern would be millions of squares.
+    let first_col = ((area.min.x - view.min.x) / cell).floor() as i64;
+    let first_row = ((area.min.y - view.min.y) / cell).floor() as i64;
+    let cols = (area.width() / cell).ceil() as i64 + 1;
+    let rows = (area.height() / cell).ceil() as i64 + 1;
     for row in 0..rows {
         for col in 0..cols {
-            if (row + col) % 2 == 0 {
+            let (cx, cy) = (first_col + col, first_row + row);
+            if (cx + cy).rem_euclid(2) == 0 {
                 continue;
             }
-            let min = rect.min + egui::vec2(col as f32 * CELL, row as f32 * CELL);
-            let cell = egui::Rect::from_min_size(min, egui::vec2(CELL, CELL))
-                .intersect(rect);
-            painter.rect_filled(cell, 0.0, light);
+            let min = view.min + egui::vec2(cx as f32 * cell, cy as f32 * cell);
+            let square = egui::Rect::from_min_size(min, egui::vec2(cell, cell)).intersect(area);
+            if square.is_positive() {
+                painter.rect_filled(square, 0.0, light);
+            }
         }
     }
 }

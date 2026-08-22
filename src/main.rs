@@ -4,8 +4,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod chrome;
 mod cli;
 mod clipboard;
+mod icons;
 mod processor;
 mod quantize;
 

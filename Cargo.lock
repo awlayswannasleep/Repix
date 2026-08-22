@@ -2933,6 +2933,7 @@ dependencies = [
  "image",
  "ndarray",
  "ort",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",
